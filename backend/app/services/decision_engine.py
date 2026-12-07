@@ -1,5 +1,6 @@
 from typing import Dict, Any, List
 from app.services.decision_policy import (
+    apply_severity_floor,
     classify_confidence,
     get_action_for_classification,
     get_decision_reason,
@@ -25,18 +26,21 @@ def evaluate_decision(confidence_data: Dict[str, Any], alert: Dict[str, Any], ev
     untrusted_count = sum(1 for e in evidence_list if e.get("trust_tier") == "UNTRUSTED")
 
     # Use centralized policy for classification
-    classification = classify_confidence(confidence)
+    classification = apply_severity_floor(
+        classify_confidence(confidence),
+        alert.get("high_severity_techniques") or [],
+    )
     action = get_action_for_classification(classification, alert)
     decision_reason = get_decision_reason(classification, confidence, evidence_list)
 
-    # Build simulated containment detail if authorized
+    # A preview is advisory only; execution is a separate, audited API workflow.
     if is_containment_authorized(classification):
         simulated_detail = {
-            "containment_type": "Host Isolation & Firewall Rule Ingestion",
+            "recommended_action": "ISOLATE_HOST",
             "target_host": target_asset,
-            "blocked_ip": source_ip,
-            "safety_banner": "SIMULATION MODE — NO REAL INFRASTRUCTURE MODIFIED",
-            "execution_status": "SUCCESS (SIMULATED)"
+            "related_source_ip": source_ip,
+            "execution_status": "NOT_DISPATCHED",
+            "safety_note": "Recommendation only. Use the gated action workflow to simulate or execute.",
         }
     elif classification == "UNCERTAIN":
         simulated_detail = {
@@ -46,17 +50,17 @@ def evaluate_decision(confidence_data: Dict[str, Any], alert: Dict[str, Any], ev
                 "confidence_score": confidence,
                 "evidence_summary": f"Total items: {len(evidence_list)} (Verified: {verified_count}, Corroborated: {corroborated_count}, Untrusted: {untrusted_count})",
                 "recommended_next_steps": [
-                    "Perform deep memory inspection on target host",
-                    "Verify if source IP belongs to partner VPN range",
-                    "Review recent user privilege escalation logs"
+                    "Review and verify the cited telemetry.",
+                    "Confirm asset ownership and business criticality.",
+                    "Document the disposition before any containment action.",
                 ]
             }
         }
     else:  # BENIGN
         simulated_detail = {
-            "monitoring_status": "Active Surveillance",
-            "safety_banner": "Event classified as benign. Continue monitoring.",
-            "execution_status": "CLOSED"
+            "monitoring_status": "Recommended",
+            "safety_note": "No containment action is recommended; continue monitoring.",
+            "execution_status": "NOT_DISPATCHED",
         }
 
     return {

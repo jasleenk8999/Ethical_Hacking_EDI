@@ -1,53 +1,26 @@
-const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000/api";
+const API_BASE = process.env.NEXT_PUBLIC_API_URL || "/api/backend";
 
-const FALLBACK_ALERTS = [
-  {
-    alert_id: "ALT-001",
-    type: "Brute Force Attack",
-    severity: "HIGH",
-    source_ip: "192.168.10.45",
-    destination_ip: "10.0.1.5",
-    target_asset: "FIN-SERVER-01",
-    user: "admin",
-    description: "Multiple failed SSH authentication attempts detected within 5-minute window.",
-    status: "INGESTED",
-    timestamp: "2026-08-11T10:30:00Z",
-  },
-  {
-    alert_id: "ALT-002",
-    type: "Phishing Attempt",
-    severity: "MEDIUM",
-    source_ip: "192.168.10.99",
-    destination_ip: "10.0.2.14",
-    target_asset: "WORKSTATION-08",
-    user: "j.smith",
-    description: "Inbound email containing spoofed domain login link flagged by mail gateway.",
-    status: "INGESTED",
-    timestamp: "2026-08-11T10:35:00Z",
-  },
-  {
-    alert_id: "ALT-003",
-    type: "Suspicious PowerShell Execution",
-    severity: "HIGH",
-    source_ip: "192.168.10.15",
-    destination_ip: "10.0.0.1",
-    target_asset: "SEC-AUTH-DC01",
-    user: "sysadmin_svc",
-    description: "Base64 encoded PowerShell script executed with elevated privileges.",
-    status: "INGESTED",
-    timestamp: "2026-08-11T10:40:00Z",
-  },
-];
+async function apiFetch(url: string, init?: RequestInit) {
+  const res = await fetch(url, {
+    ...init,
+    headers: { ...(init?.headers || {}) },
+  });
+  if (!res.ok) {
+    let detail = "";
+    try {
+      const body = await res.clone().json();
+      detail = typeof body.detail === "string" ? `: ${body.detail}` : "";
+    } catch {
+      // Some upstream errors are not JSON; preserve the status either way.
+    }
+    throw new Error(`${init?.method || "GET"} ${url} failed with ${res.status}${detail}`);
+  }
+  return res;
+}
 
 export async function fetchMetrics() {
-  try {
-    const res = await fetch(`${API_BASE}/metrics`, { cache: 'no-store' });
-    if (!res.ok) throw new Error("Failed to fetch metrics");
-    return await res.json();
-  } catch (err) {
-    console.warn(`[API] Failed to fetch metrics, backend may be offline:`, err);
-    return null;
-  }
+  const res = await apiFetch(`${API_BASE}/metrics`, { cache: "no-store" });
+  return res.json();
 }
 
 export async function fetchAlerts(statusFilter?: string, severityFilter?: string) {
@@ -56,228 +29,263 @@ export async function fetchAlerts(statusFilter?: string, severityFilter?: string
   if (statusFilter) params.append("status_filter", statusFilter);
   if (severityFilter) params.append("severity_filter", severityFilter);
   if (params.toString()) url += `?${params.toString()}`;
-  
-  try {
-    const res = await fetch(url, { cache: 'no-store' });
-    if (!res.ok) throw new Error("Failed to fetch alerts");
-    return await res.json();
-  } catch (err) {
-    console.warn(`[API] Failed to fetch alerts from ${url}, using fallback sample alerts:`, err);
-    return FALLBACK_ALERTS;
-  }
+
+  const res = await apiFetch(url, { cache: "no-store" });
+  return res.json();
 }
 
 export async function fetchAlertDetail(alertId: string) {
-  try {
-    const res = await fetch(`${API_BASE}/alerts/${alertId}`, { cache: 'no-store' });
-    if (!res.ok) throw new Error("Failed to fetch alert detail");
-    return await res.json();
-  } catch (err) {
-    console.warn(`[API] Failed to fetch alert detail for ${alertId}, using fallback:`, err);
-    return FALLBACK_ALERTS.find(a => a.alert_id === alertId) || FALLBACK_ALERTS[0];
-  }
+  const res = await apiFetch(`${API_BASE}/alerts/${alertId}`, { cache: "no-store" });
+  return res.json();
 }
 
 export async function ingestAlert(payload: any) {
-  const res = await fetch(`${API_BASE}/alerts/ingest`, {
+  const res = await apiFetch(`${API_BASE}/alerts/ingest`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload)
+    body: JSON.stringify(payload),
   });
-  if (!res.ok) {
-    const detail = await res.text().catch(() => res.statusText);
-    throw new Error(`Failed to ingest alert: ${detail}`);
-  }
   return res.json();
 }
 
 export async function runInvestigation(alertId: string, scoringMethod: string = "WEIGHTED_TRUST") {
-  const res = await fetch(`${API_BASE}/incidents/${alertId}/investigate`, {
+  const res = await apiFetch(`${API_BASE}/incidents/${alertId}/investigate`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ scoring_method: scoringMethod })
+    body: JSON.stringify({ scoring_method: scoringMethod }),
   });
-  if (!res.ok) {
-    const detail = await res.text().catch(() => res.statusText);
-    throw new Error(`Failed to run investigation: ${detail}`);
-  }
   return res.json();
 }
 
 export async function simulateContainment(alertId: string) {
-  const res = await fetch(`${API_BASE}/incidents/${alertId}/simulate-containment`, {
-    method: "POST"
+  const res = await apiFetch(`${API_BASE}/incidents/${encodeURIComponent(alertId)}/actions/simulate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action: "ISOLATE_HOST", idempotency_key: crypto.randomUUID() }),
   });
-  if (!res.ok) {
-    const detail = await res.text().catch(() => res.statusText);
-    throw new Error(`Failed to simulate containment: ${detail}`);
-  }
   return res.json();
 }
 
 export async function escalateIncident(alertId: string) {
-  const res = await fetch(`${API_BASE}/incidents/${alertId}/escalate`, {
-    method: "POST"
+  const res = await apiFetch(`${API_BASE}/incidents/${alertId}/escalate`, {
+    method: "POST",
   });
-  if (!res.ok) {
-    const detail = await res.text().catch(() => res.statusText);
-    throw new Error(`Failed to escalate incident: ${detail}`);
-  }
   return res.json();
 }
 
 export async function fetchEvidence(alertId: string) {
-  try {
-    const res = await fetch(`${API_BASE}/evidence/${alertId}`, { cache: 'no-store' });
-    if (!res.ok) throw new Error("Failed to fetch evidence");
-    return await res.json();
-  } catch (err) {
-    console.warn(`[API] Failed to fetch evidence for ${alertId}, using fallback:`, err);
-    return [
-      {
-        id: "ev-01",
-        tool_name: "Threat Intel Query",
-        evidence_type: "IP Reputation",
-        trust_tier: "VERIFIED" as const,
-        trust_weight: 1.0,
-        evidence_score: 0.95,
-        content: "Source IP 192.168.10.45 flagged in threat intelligence feeds as active brute-force node.",
-      },
-      {
-        id: "ev-02",
-        tool_name: "SIEM Log Lookup",
-        evidence_type: "Auth Logs",
-        trust_tier: "CORROBORATED" as const,
-        trust_weight: 0.6,
-        evidence_score: 0.85,
-        content: "27 failed SSH login attempts recorded on FIN-SERVER-01 within 5 minutes.",
-      },
-      {
-        id: "ev-03",
-        tool_name: "Asset Registry",
-        evidence_type: "CMDB Impact",
-        trust_tier: "VERIFIED" as const,
-        trust_weight: 1.0,
-        evidence_score: 0.90,
-        content: "FIN-SERVER-01 is Tier-1 production financial transaction processing server.",
-      },
-    ];
-  }
+  const res = await apiFetch(`${API_BASE}/evidence/${alertId}`, { cache: "no-store" });
+  return res.json();
 }
 
 export async function fetchAllEvidence() {
-  try {
-    const res = await fetch(`${API_BASE}/evidence`, { cache: 'no-store' });
-    if (!res.ok) throw new Error(`Backend returned ${res.status}`);
-    return await res.json();
-  } catch (err) {
-    console.warn(`[API] Failed to fetch all evidence, backend may be offline:`, err);
-    return [];
-  }
+  const res = await apiFetch(`${API_BASE}/evidence`, { cache: "no-store" });
+  return res.json();
 }
 
 export async function fetchAllDecisions() {
-  try {
-    const res = await fetch(`${API_BASE}/decisions`, { cache: 'no-store' });
-    if (!res.ok) throw new Error(`Backend returned ${res.status}`);
-    return await res.json();
-  } catch (err) {
-    console.warn(`[API] Failed to fetch decisions, backend may be offline:`, err);
-    return [];
-  }
+  const res = await apiFetch(`${API_BASE}/decisions`, { cache: "no-store" });
+  return res.json();
 }
 
 export async function fetchIncidentAudit(alertId: string) {
-  try {
-    const res = await fetch(`${API_BASE}/incidents/${alertId}/audit`, { cache: 'no-store' });
-    if (!res.ok) throw new Error(`Backend returned ${res.status}`);
-    return await res.json();
-  } catch (err) {
-    console.warn(`[API] Failed to fetch audit for ${alertId}, backend may be offline:`, err);
-    return [];
-  }
+  const res = await apiFetch(`${API_BASE}/incidents/${alertId}/audit`, { cache: "no-store" });
+  return res.json();
 }
 
 export async function fetchAllAuditTrails() {
-  try {
-    const res = await fetch(`${API_BASE}/audit/all`, { cache: 'no-store' });
-    if (!res.ok) throw new Error(`Backend returned ${res.status}`);
-    return await res.json();
-  } catch (err) {
-    console.warn(`[API] Failed to fetch audit trails, backend may be offline:`, err);
-    return [];
-  }
+  const res = await apiFetch(`${API_BASE}/audit/all`, { cache: "no-store" });
+  return res.json();
 }
 
 export async function verifyAuditChain() {
-  try {
-    const res = await fetch(`${API_BASE}/audit/verify`, { method: "POST" });
-    if (!res.ok) {
-      const detail = await res.text().catch(() => res.statusText);
-      throw new Error(`Failed to verify audit chain: ${detail}`);
-    }
-    return res.json();
-  } catch (err) {
-    console.warn(`[API] Failed to verify audit chain, backend may be offline:`, err);
-    throw err;
-  }
+  const res = await apiFetch(`${API_BASE}/audit/verify`, { method: "POST" });
+  return res.json();
 }
 
 export async function fetchEvaluationResults() {
-  try {
-    const res = await fetch(`${API_BASE}/evaluation/results`, { cache: 'no-store' });
-    if (!res.ok) throw new Error(`Backend returned ${res.status}`);
-    return await res.json();
-  } catch (err) {
-    console.warn(`[API] Failed to fetch evaluation results, backend may be offline:`, err);
-    return null;
-  }
+  const res = await apiFetch(`${API_BASE}/evaluation/results`, { cache: "no-store" });
+  return res.json();
+}
+
+export async function fetchConfidencePolicy() {
+  const res = await apiFetch(`${API_BASE}/evaluation/policy`, { cache: "no-store" });
+  return res.json();
+}
+
+export async function fetchCalibrationReport(agentVersion: string = "CAIRA-v1.0") {
+  const res = await apiFetch(
+    `${API_BASE}/evaluation/calibration?agent_version=${encodeURIComponent(agentVersion)}`,
+    { cache: "no-store" },
+  );
+  return res.json();
 }
 
 export async function runEvaluationHarness(agentVersion: string = "CAIRA-v1.0") {
-  const res = await fetch(`${API_BASE}/evaluation/run?agent_version=${agentVersion}`, {
-    method: "POST"
+  const res = await apiFetch(
+    `${API_BASE}/evaluation/run?agent_version=${encodeURIComponent(agentVersion)}`,
+    { method: "POST" },
+  );
+  return res.json();
+}
+
+export async function fetchIncidents() {
+  const res = await apiFetch(`${API_BASE}/incidents`, { cache: "no-store" });
+  return res.json();
+}
+
+export async function fetchIncidentDetail(incidentId: string) {
+  const res = await apiFetch(`${API_BASE}/incidents/${encodeURIComponent(incidentId)}`, { cache: "no-store" });
+  return res.json();
+}
+
+export async function simulateIncidentAction(
+  alertId: string,
+  payload: { action: string; idempotency_key: string; approved_by?: string },
+) {
+  const res = await apiFetch(`${API_BASE}/incidents/${encodeURIComponent(alertId)}/actions/simulate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
   });
-  if (!res.ok) {
-    const detail = await res.text().catch(() => res.statusText);
-    throw new Error(`Failed to run evaluation harness: ${detail}`);
-  }
+  return res.json();
+}
+
+export async function executeIncidentAction(
+  alertId: string,
+  payload: { action: string; idempotency_key: string; approved_by?: string },
+) {
+  const res = await apiFetch(`${API_BASE}/incidents/${encodeURIComponent(alertId)}/actions/execute`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return res.json();
+}
+
+export async function fetchActionAdapters() {
+  const res = await apiFetch(`${API_BASE}/actions/adapters`, { cache: "no-store" });
+  return res.json();
+}
+
+export async function fetchContainmentCandidates() {
+  const res = await apiFetch(`${API_BASE}/containment-candidates`, {
+    cache: "no-store",
+  });
+  return res.json();
+}
+
+export async function approveContainmentCandidate(
+  candidateId: string,
+  payload: { note?: string; idempotency_key?: string } = {},
+) {
+  const res = await apiFetch(
+    `${API_BASE}/containment-candidates/${encodeURIComponent(candidateId)}/approve`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    },
+  );
+  return res.json();
+}
+
+export async function rejectContainmentCandidate(
+  candidateId: string,
+  payload: { note?: string } = {},
+) {
+  const res = await apiFetch(
+    `${API_BASE}/containment-candidates/${encodeURIComponent(candidateId)}/reject`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    },
+  );
+  return res.json();
+}
+
+export async function fetchActionExecutions() {
+  const res = await apiFetch(`${API_BASE}/actions/executions`, { cache: "no-store" });
+  return res.json();
+}
+
+export async function fetchTier2Queue() {
+  const res = await apiFetch(`${API_BASE}/tier2/queue`, { cache: "no-store" });
+  return res.json();
+}
+
+export async function claimTier2Alert(alertId: string, analyst: string) {
+  const res = await apiFetch(`${API_BASE}/tier2/${encodeURIComponent(alertId)}/claim`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ analyst }),
+  });
+  return res.json();
+}
+
+export async function resolveTier2Alert(
+  alertId: string,
+  payload: { analyst: string; verdict: string; rationale: string },
+) {
+  const res = await apiFetch(`${API_BASE}/tier2/${encodeURIComponent(alertId)}/resolve`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return res.json();
+}
+
+export async function fetchFeedback() {
+  const res = await apiFetch(`${API_BASE}/feedback`, { cache: "no-store" });
+  return res.json();
+}
+
+export async function recalibratePolicy(apply: boolean = false) {
+  const res = await apiFetch(`${API_BASE}/feedback/recalibrate?apply=${apply ? "true" : "false"}`, {
+    method: "POST",
+  });
+  return res.json();
+}
+
+export async function fetchPolicyVersions() {
+  const res = await apiFetch(`${API_BASE}/evaluation/policy/versions`, { cache: "no-store" });
+  return res.json();
+}
+
+export async function activatePolicyVersion(version: string) {
+  const res = await apiFetch(
+    `${API_BASE}/evaluation/policy/versions/${encodeURIComponent(version)}/activate`,
+    { method: "POST" },
+  );
   return res.json();
 }
 
 export async function fetchScenarios() {
-  try {
-    const res = await fetch(`${API_BASE}/scenarios`, { cache: 'no-store' });
-    if (!res.ok) throw new Error(`Backend returned ${res.status}`);
-    return await res.json();
-  } catch (err) {
-    console.warn(`[API] Failed to fetch scenarios, backend may be offline:`, err);
-    return [];
-  }
+  const res = await apiFetch(`${API_BASE}/scenarios`, { cache: "no-store" });
+  return res.json();
 }
 
 export async function createScenario(payload: any) {
-  const res = await fetch(`${API_BASE}/scenarios`, {
+  const res = await apiFetch(`${API_BASE}/scenarios`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload)
+    body: JSON.stringify(payload),
   });
-  if (!res.ok) {
-    const detail = await res.text().catch(() => res.statusText);
-    throw new Error(`Failed to create scenario: ${detail}`);
-  }
+  return res.json();
+}
+
+export async function generateScenarios(count: number = 5, seed: number = 0) {
+  const res = await apiFetch(
+    `${API_BASE}/scenarios/generate?count=${count}&seed=${seed}`,
+    { method: "POST" },
+  );
   return res.json();
 }
 
 export async function fetchDatabaseSchema() {
-  try {
-    const res = await fetch(`${API_BASE}/schema`, { cache: 'no-store' });
-    if (!res.ok) throw new Error(`Backend returned ${res.status}`);
-    return await res.json();
-  } catch (err) {
-    console.warn(`[API] Failed to fetch schema, backend may be offline:`, err);
-    return null;
-  }
+  const res = await apiFetch(`${API_BASE}/schema`, { cache: "no-store" });
+  return res.json();
 }
 
 export function getReportDownloadUrl(reportType: string) {

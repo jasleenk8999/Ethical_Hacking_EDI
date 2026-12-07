@@ -133,6 +133,116 @@ class Evaluation(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
+class Incident(Base):
+    __tablename__ = "incidents"
+
+    id = Column(Integer, primary_key=True, index=True)
+    incident_id = Column(String, unique=True, index=True, nullable=False)
+    title = Column(String, nullable=False)
+    entity_key = Column(String, index=True, nullable=False)
+    severity = Column(String, default="MEDIUM")
+    status = Column(String, default="OPEN")  # OPEN, CONTAINED, CLOSED
+    first_seen = Column(String, nullable=False)
+    last_seen = Column(String, nullable=False)
+    alert_count = Column(Integer, default=0)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+class IncidentAlert(Base):
+    __tablename__ = "incident_alerts"
+
+    id = Column(Integer, primary_key=True, index=True)
+    incident_id = Column(String, index=True, nullable=False)
+    alert_id = Column(String, unique=True, index=True, nullable=False)
+    linked_at = Column(String, default=lambda: datetime.now(timezone.utc).isoformat())
+
+
+class ActionExecution(Base):
+    __tablename__ = "action_executions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    execution_id = Column(String, unique=True, index=True, nullable=False)
+    idempotency_key = Column(String, unique=True, index=True, nullable=False)
+    alert_id = Column(String, index=True, nullable=False)
+    action = Column(String, nullable=False)
+    mode = Column(String, nullable=False)  # SIMULATE or EXECUTE
+    status = Column(String, nullable=False)
+    blast_radius = Column(String, nullable=False)
+    reversible = Column(Boolean, default=True)
+    target = Column(String, nullable=True)
+    adapter = Column(String, nullable=True)
+    adapter_reference = Column(String, nullable=True)
+    error = Column(Text, nullable=True)
+    approved_by = Column(String, nullable=True)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+class ContainmentCandidate(Base):
+    """A human-approval candidate for severe endpoint activity.
+
+    Created when an investigation ends in ``UNCERTAIN`` with a reviewed
+    high-severity technique. Approval is an explicit, audited override of the
+    normal containment threshold; it never happens automatically.
+    """
+
+    __tablename__ = "containment_candidates"
+
+    id = Column(Integer, primary_key=True, index=True)
+    candidate_id = Column(String, unique=True, index=True, nullable=False)
+    alert_id = Column(String, index=True, nullable=False)
+    decision_id = Column(Integer, nullable=True, index=True)
+    status = Column(String, default="PENDING", index=True)  # PENDING, APPROVED, REJECTED
+    classification = Column(String, default="UNCERTAIN", nullable=False)
+    confidence = Column(Float, default=0.0, nullable=False)
+    asset_criticality = Column(Float, default=0.5, nullable=False)
+    techniques = Column(Text, default="[]", nullable=False)
+    reason = Column(Text, nullable=False)
+    is_evaluation = Column(Boolean, default=False, index=True)
+    evaluation_run_id = Column(String, nullable=True, index=True)
+    requested_at = Column(String, default=lambda: datetime.now(timezone.utc).isoformat())
+    resolved_at = Column(String, nullable=True)
+    resolved_by = Column(String, nullable=True)
+    resolution_note = Column(Text, nullable=True)
+    execution_id = Column(String, nullable=True)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+class AnalystFeedback(Base):
+    __tablename__ = "analyst_feedback"
+
+    id = Column(Integer, primary_key=True, index=True)
+    feedback_id = Column(String, unique=True, index=True, nullable=False)
+    alert_id = Column(String, index=True, nullable=False)
+    decision_id = Column(Integer, nullable=True, index=True)
+    analyst = Column(String, nullable=False)
+    verdict = Column(String, nullable=False)  # MALICIOUS, UNCERTAIN, BENIGN
+    rationale = Column(Text, nullable=False)
+    status = Column(String, default="OPEN")  # OPEN, CLAIMED, RESOLVED
+    claimed_by = Column(String, nullable=True)
+    claimed_at = Column(String, nullable=True)
+    resolved_at = Column(String, nullable=True)
+    is_evaluation = Column(Boolean, default=False, index=True)
+    evaluation_run_id = Column(String, nullable=True, index=True)
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
+class ConfidencePolicyVersion(Base):
+    __tablename__ = "confidence_policy_versions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    version = Column(String, unique=True, index=True, nullable=False)
+    uncertain_threshold = Column(Float, nullable=False)
+    malicious_threshold = Column(Float, nullable=False)
+    trust_weights = Column(Text, nullable=False)
+    samples = Column(Integer, default=0)
+    before_accuracy = Column(Float, default=0.0)
+    after_accuracy = Column(Float, default=0.0)
+    improvement = Column(Float, default=0.0)
+    applied = Column(Boolean, default=False, index=True)
+    created_by = Column(String, default="system")
+    created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
+
+
 # --- NEW: Real tool backing tables ---
 
 class LogEntry(Base):
@@ -141,7 +251,7 @@ class LogEntry(Base):
     id = Column(Integer, primary_key=True, index=True)
     user = Column(String, index=True, nullable=False)
     event = Column(String, nullable=False)
-    timestamp = Column(String, default=lambda: datetime.utcnow().isoformat())
+    timestamp = Column(String, default=lambda: datetime.now(timezone.utc).isoformat())
 
 
 class ThreatIntelRecord(Base):

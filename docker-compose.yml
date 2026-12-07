@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   backend:
     build:
@@ -8,18 +6,33 @@ services:
     ports:
       - "8000:8000"
     environment:
-      - DATABASE_URL=postgresql://caira_user:caira_password@db:5432/caira_db
+      - DATABASE_URL=postgresql+psycopg://caira_user:caira_password@db:5432/caira_db
+      - CAIRA_ENV=production
+      - CAIRA_AUTO_CREATE_SCHEMA=false
+      - OPENAI_COMPAT_API_KEY=${OPENAI_COMPAT_API_KEY:-}
+      - CAIRA_API_KEY=${CAIRA_API_KEY:-}
+      - CAIRA_ROLE_KEYS=${CAIRA_ROLE_KEYS:-}
+      - CAIRA_ALLOWED_ORIGINS=http://localhost:3000
+      - CAIRA_SEED_DEMO_DATA=${CAIRA_SEED_DEMO_DATA:-false}
     depends_on:
-      - db
+      db:
+        condition: service_healthy
 
   frontend:
     build:
       context: ./frontend
       dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: /api/backend
+    environment:
+      - CAIRA_BACKEND_URL=http://backend:8000
+      - CAIRA_FRONTEND_API_KEY=${CAIRA_FRONTEND_API_KEY:-}
+      - CAIRA_FRONTEND_ROLE=${CAIRA_FRONTEND_ROLE:-analyst}
+      - CAIRA_UI_ACCESS_TOKEN=${CAIRA_UI_ACCESS_TOKEN:-}
     ports:
       - "3000:3000"
-    environment:
-      - NEXT_PUBLIC_API_URL=http://localhost:8000/api
+    depends_on:
+      - backend
 
   db:
     image: postgres:15-alpine
@@ -31,6 +44,12 @@ services:
       - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U caira_user -d caira_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
 
 volumes:
   postgres_data:

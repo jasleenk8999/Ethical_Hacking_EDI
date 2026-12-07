@@ -22,6 +22,9 @@ from app.services.investigation import compute_confidence
 from app.services.investigation_transactions import InvestigationTransaction
 from app.services.audit_appender import append_audit_record, GENESIS_HASH
 from app.services.evaluation_context import EvaluationContext
+from app.services.guardrails import screen_alert
+from app.services.decision import resolve_action_for_classification
+from app.services.decision_policy import apply_severity_floor, techniques_from_payload
 from app.agent.graph import run_agent_investigation
 
 
@@ -76,6 +79,24 @@ def run_investigation_pipeline_integrated(
     
     # Start atomic transaction
     with InvestigationTransaction(db, alert_id_str) as tx:
+        screen = screen_alert(alert_record)
+        tx.record_event(
+            event_type="ALERT_INGESTED",
+            reasoning_step="Alert accepted by the investigation pipeline.",
+            event_content={
+                "alert_type": alert_record.type,
+                "severity": alert_record.severity,
+                "source_ip": alert_record.source_ip,
+                "target_asset": alert_record.target_asset,
+                **screen.as_event_content(),
+            },
+        )
+        tx.record_event(
+            event_type="NORMALIZED",
+            reasoning_step="Alert normalized into the investigation schema.",
+            event_content={"user": alert_record.user, "status": "INVESTIGATING"},
+        )
+
         # Step 1: Run the actual agent investigation
         # This returns evidence_log and raw decision without persisting ToolCalls
         raw_decision, evidence_log = run_agent_investigation(db, alert_id_str)
@@ -102,17 +123,39 @@ def run_investigation_pipeline_integrated(
                 execution_time_ms=execution_time_ms
             )
             tool_call_records.append(tool_call)
+            tx.record_event(
+                event_type="TOOL_CALL",
+                reasoning_step=f"Executed {tool_name}.",
+                event_content={
+                    "tool_name": tool_name,
+                    "execution_time_ms": execution_time_ms,
+                    "source_id": getattr(evidence_item, "source_id", None),
+                },
+                actor="agent",
+            )
         
         # Step 3: Record Evidence items
         # Each evidence item in evidence_log corresponds to one ToolCall
         evidence_items_data = []
+        raw_citations = set(
+            raw_decision.cited_evidence
+            if isinstance(raw_decision.cited_evidence, list)
+            else []
+        )
+        persisted_citations = []
         for idx, evidence_item in enumerate(evidence_log):
             tool_name = getattr(evidence_item, "source_tool", "unknown_tool")
             tier = str(getattr(evidence_item, "trust_tier", "UNTRUSTED")).upper()
             raw_strength = float(getattr(evidence_item, "raw_strength", 0.0))
-            
+            temporary_id = getattr(evidence_item, "evidence_id", None)
+            persisted_id = f"EV-{tool_name[:3].upper()}-{alert_id_str[-4:]}-{uuid4().hex[:6]}"
+            normalized_tool = tool_name.removesuffix("_tool")
+            cited = temporary_id in raw_citations or tool_name in raw_citations or normalized_tool in raw_citations
+            if cited:
+                persisted_citations.append(persisted_id)
+
             evidence_items_data.append({
-                "evidence_id": f"EV-{tool_name[:3].upper()}-{alert_id_str[-4:]}-{uuid4().hex[:6]}",
+                "evidence_id": persisted_id,
                 "tool_name": tool_name,
                 "evidence_type": "AGENT_LOOKUP",
                 "content": getattr(evidence_item, "content", {}),
@@ -125,24 +168,80 @@ def run_investigation_pipeline_integrated(
                 }.get(tier, 0.2),
                 "reason": f"Tool evidence from {tool_name}",
                 "raw_strength": raw_strength,
-                "cited": tool_name in getattr(raw_decision, "cited_evidence", [])
+                "cited": cited
             })
         
         evidence_records = tx.record_evidence(evidence_items_data)
+        for record in evidence_records:
+            tx.record_event(
+                event_type="EVIDENCE_RECORDED",
+                reasoning_step=f"Recorded evidence {record.evidence_id}.",
+                event_content={
+                    "evidence_id": record.evidence_id,
+                    "tool_name": record.tool_name,
+                    "trust_tier": record.trust_tier,
+                    "raw_strength": record.raw_strength,
+                },
+                actor="agent",
+            )
         
         # Step 4: Calculate final confidence (override LLM's self-reported)
         computed_confidence = compute_confidence(evidence_log)
         llm_reported = raw_decision.confidence
+        tx.record_event(
+            event_type="CONFIDENCE_COMPUTED",
+            reasoning_step="Computed reliability-weighted confidence.",
+            event_content={
+                "confidence": computed_confidence,
+                "llm_reported": llm_reported,
+            },
+            actor="agent",
+        )
         
         # Step 5: Record Decision
+        techniques = techniques_from_payload(alert_record.raw_payload)
+        raw_classification = raw_decision.verdict.upper()
+        classification = apply_severity_floor(raw_classification, techniques)
+        floor_applied = classification != raw_classification
+        action = (
+            resolve_action_for_classification(classification).upper()
+            if floor_applied
+            else raw_decision.action.upper()
+        )
+        if floor_applied:
+            tx.record_event(
+                event_type="SEVERITY_FLOOR_APPLIED",
+                reasoning_step=(
+                    "High-severity endpoint technique present; upgraded "
+                    "BENIGN to UNCERTAIN. Automatic containment still "
+                    "requires intel-corroborated MALICIOUS confidence."
+                ),
+                event_content={
+                    "raw_classification": raw_classification,
+                    "classification": classification,
+                    "techniques": techniques,
+                    "confidence": computed_confidence,
+                },
+                actor="policy",
+            )
         decision = tx.record_decision(
             confidence=computed_confidence,
             llm_reported_confidence=llm_reported,
-            classification=raw_decision.verdict.upper(),
-            action=raw_decision.action.upper(),
+            classification=classification,
+            action=action,
             scoring_method=scoring_method,
-            decision_reason=f"Evidence-gated investigation for {alert_id_str}: computed confidence {computed_confidence:.2f} (LLM reported: {llm_reported:.2f}).",
-            cited_evidence=raw_decision.cited_evidence if isinstance(raw_decision.cited_evidence, list) else []
+            decision_reason=(
+                f"Evidence-gated investigation for {alert_id_str}: computed "
+                f"confidence {computed_confidence:.2f} (LLM reported: "
+                f"{llm_reported:.2f})."
+                + (
+                    f" Severity floor applied: {raw_classification} -> "
+                    f"{classification} for techniques {techniques}."
+                    if floor_applied
+                    else ""
+                )
+            ),
+            cited_evidence=persisted_citations
         )
         
         # Step 6: Record Audit Trail
@@ -150,17 +249,43 @@ def run_investigation_pipeline_integrated(
             event_type="DECISION_FINALIZED",
             reasoning_step=decision.decision_reason,
             event_content={
+                "decision_id": decision.id,
                 "confidence": computed_confidence,
                 "llm_reported": llm_reported,
                 "action": decision.action,
+                "cited_evidence": decision.cited_evidence,
                 "evidence_count": len(evidence_records),
                 "tool_count": len(tool_call_records)
             }
         )
+        tx.record_event(
+            event_type=(
+                "ACTION_RECOMMENDED"
+                if decision.action.lower() != "none"
+                else "ACTION_DEFERRED"
+            ),
+            reasoning_step=(
+                "A gated containment action is recommended; no adapter was dispatched."
+                if decision.action.lower() != "none"
+                else "No automated action; alert remains monitored."
+            ),
+            event_content={"action": decision.action, "dispatched": False},
+            actor="agent",
+        )
         
         # Explicit commit (all-or-nothing)
         tx.commit()
-        
+
+        # A severe technique that lands in the uncertain band becomes a human
+        # containment candidate. This is advisory: nothing is contained until a
+        # named tier-2 or admin actor approves it.
+        try:
+            from app.services.containment_candidates import maybe_create_candidate
+
+            maybe_create_candidate(db, alert_record, decision, techniques)
+        except Exception:
+            db.rollback()
+
         # Return result matching expected API response format
         return {
             "confidence": computed_confidence,
